@@ -1,46 +1,68 @@
-// Package config reads the service configuration from the environment.
+// Package config reads the worker configuration from the environment.
 // Secrets are never passed as values: only paths to Docker secret files.
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
+
+	"github.com/radix54/anon-fb-service/db"
 )
 
-// Config is the service configuration.
+// Config is the worker configuration. It has no listen address: tally-worker
+// serves no HTTP route.
 type Config struct {
-	DBHost         string // Postgres host
-	DBName         string // database name
-	DBUser         string // database role
-	DBPasswordFile string // Docker secret with the role's password
-	KMFile         string // k_M, 32 raw bytes (D11)
-	RetentionDays  string // retention after close (D16)
-	Threshold      string // t, the same for every round (D23); must equal round's
+	DB            db.Config // the database and the tally_svc role
+	KMFile        string    // k_M, 32 raw bytes; wraps each round's k_eph (D11)
+	RetentionDays int       // RETENTION_DAYS, how long a closed round is kept (D16)
+	Threshold     int       // T, the t of every round (D23); must equal round-service's
 }
 
-// Load reads the configuration and checks that required values are set.
-func Load() (Config, error) {
+// Load reads the configuration from the process environment and checks it.
+func Load() (Config, error) { return load(os.Getenv) }
+
+// load reads the configuration through getenv; an empty value means unset.
+// The numbers are parsed here, so a bad value stops the worker at start.
+func load(getenv func(string) string) (Config, error) {
+	env := func(key, def string) string {
+		if v := getenv(key); v != "" {
+			return v
+		}
+		return def
+	}
 	c := Config{
-		DBHost:         env("DB_HOST", "postgres"),
-		DBName:         env("DB_NAME", "apocm"),
-		DBUser:         env("DB_USER", ""),
-		DBPasswordFile: env("DB_PASSWORD_FILE", ""),
-		KMFile:         env("K_M_FILE", "/run/secrets/k_m"),
-		RetentionDays:  env("RETENTION_DAYS", "90"),
-		Threshold:      env("T", "3"),
+		DB: db.Config{
+			Host:         env("DB_HOST", "postgres"),
+			Name:         env("DB_NAME", "apocm"),
+			User:         env("DB_USER", ""),
+			PasswordFile: env("DB_PASSWORD_FILE", ""),
+		},
+		KMFile: env("K_M_FILE", "/run/secrets/k_m"),
 	}
-	if c.DBUser == "" {
-		return Config{}, fmt.Errorf("config: DB_USER is required")
+	if c.DB.User == "" {
+		return Config{}, errors.New("config: DB_USER is required")
 	}
-	if c.DBPasswordFile == "" {
-		return Config{}, fmt.Errorf("config: DB_PASSWORD_FILE is required")
+	if c.DB.PasswordFile == "" {
+		return Config{}, errors.New("config: DB_PASSWORD_FILE is required")
+	}
+	var err error
+	if c.RetentionDays, err = positiveInt("RETENTION_DAYS", env("RETENTION_DAYS", "90")); err != nil {
+		return Config{}, err
+	}
+	if c.Threshold, err = positiveInt("T", env("T", "3")); err != nil {
+		return Config{}, err
 	}
 	return c, nil
 }
 
-func env(key, def string) string {
-	if v, ok := os.LookupEnv(key); ok && v != "" {
-		return v
+// positiveInt parses value, the setting named key, as a decimal integer of at
+// least 1.
+func positiveInt(key, value string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("config: %s must be a positive integer", key)
 	}
-	return def
+	return n, nil
 }
