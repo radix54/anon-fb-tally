@@ -61,3 +61,21 @@ func TestLoadRejectsBadNumbers(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadBounds checks the floor of T and the ceiling of RETENTION_DAYS,
+// and that the edges themselves are allowed.
+func TestLoadBounds(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+		ok         bool
+	}{
+		{"T", "2", false}, {"T", "3", true}, {"T", "50", true},
+		{"RETENTION_DAYS", "91", false}, {"RETENTION_DAYS", "90", true}, {"RETENTION_DAYS", "1", true},
+	} {
+		m := required()
+		m[tc.key] = tc.value
+		if _, err := load(envOf(m)); (err == nil) != tc.ok {
+			t.Errorf("%s=%s: err = %v, want ok %v", tc.key, tc.value, err, tc.ok)
+		}
+	}
+}

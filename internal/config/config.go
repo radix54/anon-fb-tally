@@ -1,5 +1,8 @@
 // Package config reads the worker configuration from the environment.
 // Secrets are never passed as values: only paths to Docker secret files.
+//
+// T and RETENTION_DAYS may be made stricter than the spec's defaults (D16),
+// never weaker: Load refuses a value outside the bounds below.
 package config
 
 import (
@@ -9,6 +12,14 @@ import (
 	"strconv"
 
 	"github.com/radix54/anon-fb-service/db"
+)
+
+// The bounds of the settings. Short retention is the spec's mitigation for a
+// compromised enrollment-service (D1) and for harvest-now attacks, so
+// RETENTION_DAYS may not go above the spec's 90 days.
+const (
+	MinThreshold     = 3  // T may not go below the spec's t = 3
+	MaxRetentionDays = 90 // RETENTION_DAYS may not go above 90
 )
 
 // Config is the worker configuration. It has no listen address: tally-worker
@@ -53,6 +64,12 @@ func load(getenv func(string) string) (Config, error) {
 	}
 	if c.Threshold, err = positiveInt("T", env("T", "3")); err != nil {
 		return Config{}, err
+	}
+	if c.RetentionDays > MaxRetentionDays {
+		return Config{}, fmt.Errorf("config: RETENTION_DAYS=%d is above the ceiling of %d", c.RetentionDays, MaxRetentionDays)
+	}
+	if c.Threshold < MinThreshold {
+		return Config{}, fmt.Errorf("config: T=%d is below the floor of %d", c.Threshold, MinThreshold)
 	}
 	return c, nil
 }
