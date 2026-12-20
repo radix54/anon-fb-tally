@@ -68,8 +68,13 @@ They also show that the tests catch a naive shuffle and a random rotation.
 | `DB_USER` | required | The `tally_svc` role |
 | `DB_PASSWORD_FILE` | required | Docker secret file with that role's password |
 | `K_M_FILE` | `/run/secrets/k_m` | k_M, 32 raw bytes, shared with submission-service only (D11) |
-| `RETENTION_DAYS` | `90` | Days a closed round is kept after `closes_at` (D16) |
-| `T` | `3` | The threshold t of every round (D23); must equal round-service's |
+| `RETENTION_DAYS` | `90` | Days a closed round is kept after `closes_at` (D16); from 1 to 90 |
+| `T` | `3` | The threshold t of every round (D23); at least 3; must equal round-service's |
+
+Both may be made stricter than the spec's defaults, never weaker: the worker
+refuses to start with `T` below 3 or `RETENTION_DAYS` above 90. Short
+retention limits what a compromised enrollment-service (D1) or a future
+quantum attacker can link.
 
 ## Development
 
