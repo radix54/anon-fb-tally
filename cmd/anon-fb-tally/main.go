@@ -1,4 +1,4 @@
-// Command anon-fb-tally closes rounds: threshold, shuffle, publish or shred, retention.
+// Command anon-fb-tally opens rounds (creating k_eph) and closes them: threshold, shuffle, publish or shred, retention.
 package main
 
 import (

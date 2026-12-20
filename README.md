@@ -2,16 +2,17 @@
 
 # anon-fb-tally
 
-Round closer: at closes_at counts distinct signers, publishes a crypto/rand shuffle if d >= t, destroys k_eph, and purges expired rounds.
+Round opener and closer: at opens_at creates the round's k_eph under k_M (D11); at closes_at counts distinct signers, publishes a crypto/rand shuffle if d >= t, destroys k_eph, and purges expired rounds.
 
 Part of the anonymous feedback system (anon-fb). See the architecture and
-crypto protocol spec for the design; decision numbers (D1-D20) refer to it.
+crypto protocol spec for the design; decision numbers (D1-D27) refer to it.
 
 
     ## Rules
 
     - No HTTP route at all.
     - Shuffle with Fisher-Yates over crypto/rand only.
+    - Open in one transaction: insert the wrapped k_eph, set state = open.
     - Close in one transaction: publish, delete staging rows, delete the wrapped k_eph.
 
 
