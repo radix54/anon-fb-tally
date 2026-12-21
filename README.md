@@ -41,6 +41,10 @@ A k_eph that does not unwrap, or a damaged ring, is an error, never a
 discard: the round stays open and the next run tries again, so a wrong k_M
 cannot shred a round.
 
+At start, after migrating `submissions`, the worker waits until
+round-service has created `rounds.rounds`, checking once a second: the two
+services start in no fixed order, and every step reads that table.
+
 Once a day, starting when the worker starts, published items of rounds past
 `retention_until` are deleted and the three tables are vacuumed (NFR2).
 round-service empties the ring and pk_E of those rounds itself.
@@ -53,7 +57,7 @@ They also show that the tests catch a naive shuffle and a random rotation.
 
 | Path | Contents |
 | --- | --- |
-| `cmd/anon-fb-tally` | Reads the configuration and k_M, migrates `submissions`, runs the loops |
+| `cmd/anon-fb-tally` | Reads the configuration and k_M, migrates `submissions`, waits for `rounds.rounds`, runs the loops |
 | `internal/tally` | Opening, the close decision, the shuffle and the loop, over a small `Store` interface |
 | `internal/store` | The PostgreSQL transactions behind `Store`, and the purge |
 | `internal/config` | The environment variables below |
