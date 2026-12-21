@@ -483,6 +483,55 @@ func TestLoopStartsWithAStep(t *testing.T) {
 	}
 }
 
+func TestWaitForReturnsOnceReady(t *testing.T) {
+	calls := 0
+	err := WaitFor(context.Background(), time.Millisecond, func(context.Context) (bool, error) {
+		calls++
+		return calls == 3, nil
+	})
+	if err != nil || calls != 3 {
+		t.Fatalf("WaitFor: %v after %d calls, want nil after 3", err, calls)
+	}
+}
+
+func TestWaitForChecksAtStart(t *testing.T) {
+	calls := 0
+	err := WaitFor(context.Background(), time.Hour, func(context.Context) (bool, error) {
+		calls++
+		return true, nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("WaitFor: %v after %d calls; the first check waited for a tick", err, calls)
+	}
+}
+
+func TestWaitForStopsAtAnError(t *testing.T) {
+	failure := errors.New("the database refused")
+	calls := 0
+	err := WaitFor(context.Background(), time.Millisecond, func(context.Context) (bool, error) {
+		calls++
+		return false, failure
+	})
+	if !errors.Is(err, failure) || calls != 1 {
+		t.Fatalf("WaitFor: %v after %d calls, want the check's error after 1", err, calls)
+	}
+}
+
+func TestWaitForStopsWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	err := WaitFor(ctx, time.Millisecond, func(context.Context) (bool, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return false, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitFor: %v, want context.Canceled", err)
+	}
+}
+
 // FuzzOpenRecord seals arbitrary plaintext as a staged record, as a tampered
 // database could hold it. openRecord must never panic, and must accept only
 // a c || sigma that verifies for the round.

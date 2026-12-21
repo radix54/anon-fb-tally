@@ -39,6 +39,15 @@ func New(pool *pgxpool.Pool, retentionDays int) *Store {
 	return &Store{pool: pool, retentionDays: retentionDays}
 }
 
+// RoundsReady reports whether round-service has created rounds.rounds,
+// which every other method reads. to_regclass gives NULL, not an error, for
+// a table that does not exist yet.
+func (s *Store) RoundsReady(ctx context.Context) (bool, error) {
+	var ready bool
+	err := s.pool.QueryRow(ctx, "SELECT to_regclass('rounds.rounds') IS NOT NULL").Scan(&ready)
+	return ready, err
+}
+
 // OpenNext implements tally.Store. FOR UPDATE SKIP LOCKED lets several
 // workers run at once: each takes a different round, or none.
 func (s *Store) OpenNext(ctx context.Context, wrapKey func(uuid.UUID) (tally.RoundKey, error)) (uuid.UUID, bool, error) {

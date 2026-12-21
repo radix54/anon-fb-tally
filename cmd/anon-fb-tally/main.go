@@ -6,10 +6,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/radix54/anon-fb-service/db"
 	"github.com/radix54/anon-fb-service/logx"
@@ -56,6 +58,15 @@ func run() error {
 	slog.Info("schema migrated", "migrations", n)
 
 	st := store.New(pool, cfg.RetentionDays)
+	// round-service creates rounds.rounds; wait for it rather than fail
+	// every step until it does.
+	if err := tally.WaitFor(ctx, time.Second, st.RoundsReady); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil // stopped while waiting
+		}
+		return err
+	}
+	slog.Info("rounds schema ready")
 	go tally.Loop(ctx, tally.PurgeEvery, "purge", func(ctx context.Context) error {
 		items, err := st.Purge(ctx)
 		if err == nil {

@@ -211,6 +211,29 @@ func openRecord(kEph []byte, c Closing, ring lrs.Ring, rec Record) (protocol.Ite
 	return protocol.Item{Envelope: env, Signature: sigma, Receipt: d[:]}, tag, nil
 }
 
+// WaitFor calls ready at once and then every interval until it reports true,
+// and returns nil. It returns ready's error, or ctx's error if ctx ends
+// first. The worker uses it at start: round-service creates rounds.rounds,
+// and the two services start in no fixed order.
+func WaitFor(ctx context.Context, every time.Duration, ready func(context.Context) (bool, error)) error {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		ok, err := ready(ctx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
 // Loop calls step at once and then every interval until ctx ends. A failed
 // step is logged under name and tried again at the next tick, so a database
 // outage delays the work but never stops the worker.
