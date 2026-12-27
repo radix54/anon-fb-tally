@@ -2,7 +2,7 @@
 
 # anon-fb-tally
 
-Round opener and closer: at opens_at creates the round's k_eph under k_M (D11); at closes_at counts distinct signers, publishes a crypto/rand shuffle if d >= t, destroys k_eph, and purges expired rounds.
+Round opener and closer: at opens_at creates the round's k_eph under k_M (D11); at closes_at drops invalid items, counts distinct signers, publishes a crypto/rand shuffle if d >= t, destroys k_eph, and purges expired rounds.
 
 Part of the anonymous feedback system (anon-fb). See the architecture and
 crypto protocol spec for the design; decision numbers (D1-D27) refer to it.
@@ -14,7 +14,8 @@ crypto protocol spec for the design; decision numbers (D1-D27) refer to it.
 - Open in one transaction: insert the wrapped k_eph, set state = open.
 - Close in one transaction: publish, delete staging rows, delete the wrapped k_eph.
 - Owns the `submissions` schema. submission-service gets only INSERT on
-  `staging` and SELECT on `round_keys`.
+  `staging` and SELECT on `round_keys`. The `viewer` role, which anyone may use,
+  gets SELECT on `staging` and `published_feedback`, never on `round_keys`.
 
 ## How it works
 
@@ -26,12 +27,14 @@ Once a minute, as `tally_svc`:
 2. **Close.** Each open round with `closes_at` ≤ now is taken with
    `FOR UPDATE SKIP LOCKED` and marked `closing`. Its key row is locked
    `FOR UPDATE`, which waits for submissions in flight. Every staged record
-   is opened under k_eph and checked again: size, header and signature. A
-   record that fails is dropped and counted in a warning. Link tags stay in
-   memory.
+   is opened under k_eph and checked: size, header and signature. This is the
+   only place on the server that checks a signature (SR2): submission-service
+   stores every well-formed item (NFR4). A record that fails is dropped, and
+   the log says how many were. Records are read one at a time, so junk never
+   fills the memory. Link tags stay in memory.
 3. **Decide.** With fewer than t distinct tags the round is `discarded`, and
    neither the number of signers nor of records is kept (FR5). Otherwise
-   every record is published in a Fisher-Yates order drawn from crypto/rand,
+   every valid record is published in a Fisher-Yates order drawn from crypto/rand,
    written at positions 0, 1, … in that order (SR9). Either way the staged
    rows and the round key are deleted (crypto-shredding), `retention_until`
    becomes `closes_at` + `RETENTION_DAYS`, and everything commits at once.

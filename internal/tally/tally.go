@@ -1,7 +1,9 @@
 // Package tally opens and closes rounds (D11, D15). It draws each round's
-// k_eph when the round opens. At closes_at it re-checks every staged record,
-// counts distinct signers, and either publishes the records in a random order
-// or shreds them (FR5, SR9). It has no HTTP route.
+// k_eph when the round opens. At closes_at it verifies every staged record,
+// drops the invalid ones, counts distinct signers, and either publishes the
+// valid records in a random order or shreds the round (FR5, SR9). No service
+// checks a signature before that (NFR4), so this package alone keeps forged
+// feedback out of a result (SR2). It has no HTTP route.
 package tally
 
 import (
@@ -9,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"iter"
 	"log/slog"
 	"time"
 	"uuid"
@@ -44,13 +47,15 @@ type Record struct {
 	Blob  []byte
 }
 
-// Closing is a round being closed, with everything decide reads.
+// Closing is a round being closed, with everything decide reads. Records yields
+// the staged records one at a time: anyone can stage junk, so they are never
+// all held in memory. It ends after the first error.
 type Closing struct {
 	ID               uuid.UUID
 	Ring             []byte // R in its lrs encoding
 	EvaluatorKeyHash []byte // H(pk_E)
 	Key              RoundKey
-	Records          []Record
+	Records          iter.Seq2[Record, error]
 }
 
 // Outcome is the choice for a closing round. Items, in their published
@@ -149,11 +154,11 @@ func (w *Worker) wrapRoundKey(rid uuid.UUID) (RoundKey, error) {
 	return RoundKey{Nonce: sealed[:wrap.NonceSize], Wrapped: sealed[wrap.NonceSize:]}, nil
 }
 
-// decide re-checks a closing round's records and chooses its outcome (close
-// steps 3 to 6). A record that does not open, parse or verify is dropped:
-// only a bug or a tampered database gets one past submission-service. With
+// decide verifies a closing round's records and chooses its outcome (close
+// steps 3 to 6). A record that does not open, parse or verify is dropped and
+// counts for nothing: submission-service stores every well-formed item. With
 // fewer than t distinct signers the round is discarded, and neither their
-// number nor the number of records is kept. Otherwise every record is
+// number nor the number of records is kept. Otherwise every valid record is
 // published, in a uniformly random order. A k_eph that does not unwrap is an
 // error, never a discard, so a wrong k_M cannot shred a round.
 func (w *Worker) decide(c Closing) (Outcome, error) {
@@ -168,16 +173,21 @@ func (w *Worker) decide(c Closing) (Outcome, error) {
 	}
 	signers := map[string]bool{} // link tags, only ever in memory
 	var items []protocol.Item
-	for _, rec := range c.Records {
+	dropped := 0
+	for rec, err := range c.Records {
+		if err != nil {
+			return Outcome{}, err
+		}
 		item, tag, err := openRecord(kEph, c, ring, rec)
 		if err != nil {
+			dropped++
 			continue
 		}
 		items = append(items, item)
 		signers[string(tag)] = true
 	}
-	if dropped := len(c.Records) - len(items); dropped > 0 {
-		slog.Warn("records dropped at close", "rid", c.ID.String(), "dropped", dropped)
+	if dropped > 0 {
+		slog.Info("invalid records dropped", "rid", c.ID.String(), "dropped", dropped)
 	}
 	if len(signers) < w.threshold {
 		return Outcome{}, nil
@@ -188,8 +198,9 @@ func (w *Worker) decide(c Closing) (Outcome, error) {
 	return Outcome{Publish: true, Items: items}, nil
 }
 
-// openRecord opens one staged record and repeats submission-service's checks
-// (server steps 2 to 4). It returns the item to publish and its link tag.
+// openRecord opens one staged record, repeats submission-service's checks of
+// its size and header, and verifies its signature over the ring. It returns
+// the item to publish and its link tag.
 func openRecord(kEph []byte, c Closing, ring lrs.Ring, rec Record) (protocol.Item, lrs.Tag, error) {
 	pt, err := wrap.Open(kEph, bytes.Join([][]byte{rec.Nonce, rec.Blob}, nil), protocol.StagingAAD(c.ID, rec.ID))
 	if err != nil {

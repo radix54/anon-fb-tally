@@ -24,7 +24,20 @@ type fakeRound struct {
 	pkEHash   []byte
 	key       *RoundKey // nil before the round opens and after it closes
 	staged    []Record
+	readErr   error // fails the read of the staged records after the last one
 	published []protocol.Item
+}
+
+// records yields the staged records, then readErr if it is set.
+func (r *fakeRound) records(yield func(Record, error) bool) {
+	for _, rec := range r.staged {
+		if !yield(rec, nil) {
+			return
+		}
+	}
+	if r.readErr != nil {
+		yield(Record{}, r.readErr)
+	}
 }
 
 // fakeStore treats every round as due. Like the real store, it opens a round
@@ -60,7 +73,7 @@ func (s *fakeStore) CloseNext(_ context.Context, decide func(Closing) (Outcome, 
 		if r.state != "open" {
 			continue
 		}
-		out, err := decide(Closing{ID: r.id, Ring: r.ring, EvaluatorKeyHash: r.pkEHash, Key: *r.key, Records: r.staged})
+		out, err := decide(Closing{ID: r.id, Ring: r.ring, EvaluatorKeyHash: r.pkEHash, Key: *r.key, Records: r.records})
 		if err != nil {
 			return Closed{}, false, err
 		}
@@ -341,7 +354,7 @@ func TestCloseOfAnEmptyRound(t *testing.T) {
 	}
 }
 
-func TestCloseDropsRecordsThatFailAgain(t *testing.T) {
+func TestCloseDropsInvalidRecords(t *testing.T) {
 	w, s, kM := newWorker(t)
 	rd, kEph := openRound(t, w, s, kM, 5)
 	good := [][]byte{rd.submit(t, kEph, 0), rd.submit(t, kEph, 1), rd.submit(t, kEph, 2)}
@@ -387,6 +400,59 @@ func TestCloseDropsRecordsThatFailAgain(t *testing.T) {
 	}
 	if rd.state != "published" || !sameSet(receipts(rd.published), good) {
 		t.Fatalf("state %q, %d items: only the three good records may be published", rd.state, len(rd.published))
+	}
+}
+
+// TestForgedRecordsNeverReachTheThreshold checks SR2 where it is enforced: an
+// outsider fills the round with items signed over a ring of their own, and two
+// members write. The forgeries must not make up the missing third signer.
+func TestForgedRecordsNeverReachTheThreshold(t *testing.T) {
+	w, s, kM := newWorker(t)
+	rd, kEph := openRound(t, w, s, kM, 5)
+	rd.submit(t, kEph, 0)
+	rd.submit(t, kEph, 1)
+	for range 5 {
+		pk, sk, err := lsag.Scheme{}.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := [][]byte{pk}
+		for i := 1; i < rd.ringR.Len(); i++ {
+			keys = append(keys, rd.ringR.Key(i))
+		}
+		ring, err := lrs.NewRing(keys, lsag.PublicKeySize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := rd.item(t, 0)
+		sigma, err := lsag.Scheme{}.Sign(protocol.SignedMessage(c), ring, lrs.Scope(protocol.TagLink, rd.id[:]), ring.Index(pk), sk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rd.stage(t, kEph, bytes.Join([][]byte{c, sigma}, nil))
+	}
+	if err := w.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rd.state != "discarded" || rd.published != nil {
+		t.Fatalf("state %q: forged items counted as signers", rd.state)
+	}
+}
+
+// TestCloseWithAReadErrorKeepsTheRound checks that a database failure halfway
+// through the staged records never publishes or discards what was read so far.
+func TestCloseWithAReadErrorKeepsTheRound(t *testing.T) {
+	w, s, kM := newWorker(t)
+	rd, kEph := openRound(t, w, s, kM, 5)
+	for i := range 3 {
+		rd.submit(t, kEph, i)
+	}
+	rd.readErr = errors.New("connection lost")
+	if err := w.RunOnce(context.Background()); !errors.Is(err, rd.readErr) {
+		t.Fatalf("err = %v", err)
+	}
+	if rd.state != "open" || rd.key == nil || rd.published != nil {
+		t.Fatalf("state %q: the round was changed", rd.state)
 	}
 }
 

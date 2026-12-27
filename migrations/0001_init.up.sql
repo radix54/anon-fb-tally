@@ -35,5 +35,5 @@ CREATE TABLE submissions.published_feedback (
 
 GRANT SELECT ON submissions.round_keys TO submit_svc;
 GRANT INSERT ON submissions.staging TO submit_svc;
-GRANT SELECT ON submissions.staging, submissions.published_feedback TO public_reader; -- D14
+GRANT SELECT ON submissions.staging, submissions.published_feedback TO viewer; -- anyone may read them (FR7, D14)
 GRANT SELECT ON submissions.published_feedback TO round_svc;

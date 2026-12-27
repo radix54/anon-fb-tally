@@ -7,6 +7,7 @@ package store
 import (
 	"context"
 	"errors"
+	"iter"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -115,19 +116,7 @@ func (s *Store) CloseNext(ctx context.Context, decide func(tally.Closing) (tally
 		Scan(&c.Key.Nonce, &c.Key.Wrapped); err != nil {
 		return tally.Closed{}, false, err
 	}
-	rows, err := tx.Query(ctx, "SELECT rec_id, nonce, blob FROM submissions.staging WHERE rid = $1", c.ID)
-	if err != nil {
-		return tally.Closed{}, false, err
-	}
-	c.Records, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (tally.Record, error) {
-		var r tally.Record
-		err := row.Scan(&r.ID, &r.Nonce, &r.Blob)
-		return r, err
-	})
-	if err != nil {
-		return tally.Closed{}, false, err
-	}
-
+	c.Records = records(ctx, tx, c.ID)
 	out, err := decide(c)
 	if err != nil {
 		return tally.Closed{}, false, err
@@ -154,6 +143,30 @@ func (s *Store) CloseNext(ctx context.Context, decide func(tally.Closing) (tally
 		return tally.Closed{}, false, err
 	}
 	return tally.Closed{ID: c.ID, Published: out.Publish}, true, nil
+}
+
+// records yields the staged records of round rid as they arrive from the
+// database, one in memory at a time. The query runs when the loop over them
+// starts, and ends with it, so tx is free again afterwards.
+func records(ctx context.Context, tx pgx.Tx, rid uuid.UUID) iter.Seq2[tally.Record, error] {
+	return func(yield func(tally.Record, error) bool) {
+		rows, err := tx.Query(ctx, "SELECT rec_id, nonce, blob FROM submissions.staging WHERE rid = $1", rid)
+		if err != nil {
+			yield(tally.Record{}, err)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r tally.Record
+			err := rows.Scan(&r.ID, &r.Nonce, &r.Blob)
+			if !yield(r, err) || err != nil {
+				return
+			}
+		}
+		if err := rows.Err(); err != nil {
+			yield(tally.Record{}, err)
+		}
+	}
 }
 
 // Vacuum implements tally.Store.
