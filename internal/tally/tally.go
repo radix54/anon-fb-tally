@@ -190,10 +190,11 @@ func (w *Worker) wrapRoundKey(rid uuid.UUID) (RoundKey, error) {
 	return RoundKey{Nonce: sealed[:wrap.NonceSize], Wrapped: sealed[wrap.NonceSize:]}, nil
 }
 
-// decide verifies a closing round's records and chooses its outcome. A record that does not open, parse or verify is dropped and
-// counts for nothing: submission-service stores every well-formed item. With
-// fewer than t distinct signers the round is discarded, and neither their
-// number nor the number of records is kept. Otherwise every valid record is
+// decide verifies a closing round's records and chooses its outcome. A record
+// that does not open, parse or verify is dropped and counts for nothing:
+// submission-service stores every well-formed item. With fewer than t distinct
+// signers the round is discarded, and neither their number nor the number of
+// records is kept. Otherwise every valid record is
 // published, in a uniformly random order. A k_eph that does not unwrap is an
 // error, never a discard, so a wrong k_M cannot shred a round.
 func (w *Worker) decide(c Closing) (Outcome, error) {

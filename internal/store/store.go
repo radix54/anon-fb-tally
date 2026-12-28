@@ -1,7 +1,8 @@
 // Package store is tally-worker's PostgreSQL side. As tally_svc it owns the
 // submissions schema; on rounds.rounds it may read every column and change
 // only ring, state and retention_until; of the enrollment schema it sees only
-// the public keys. Every open and every close is one transaction. anon-fb's integration tests run it against a real database.
+// the public keys. Every open and every close is one transaction. anon-fb's
+// integration tests run it against a real database.
 package store
 
 import (
