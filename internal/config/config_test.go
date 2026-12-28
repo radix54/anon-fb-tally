@@ -20,22 +20,21 @@ func TestLoadDefaults(t *testing.T) {
 	if c.DB.Host != "postgres" || c.DB.Name != "apocm" || c.DB.User != "tally_svc" || c.KMFile != "/run/secrets/k_m" {
 		t.Fatalf("config = %+v", c)
 	}
-	// D16: t = 3, RETENTION_DAYS = 90.
-	if c.Threshold != 3 || c.RetentionDays != 90 {
-		t.Fatalf("t = %d, retention = %d days", c.Threshold, c.RetentionDays)
+	if c.RetentionDays != 90 {
+		t.Fatalf("retention = %d days", c.RetentionDays)
 	}
 }
 
 func TestLoadOverrides(t *testing.T) {
 	m := required()
-	for k, v := range map[string]string{"DB_HOST": "db", "DB_NAME": "x", "K_M_FILE": "/k", "RETENTION_DAYS": "30", "T": "5"} {
+	for k, v := range map[string]string{"DB_HOST": "db", "DB_NAME": "x", "K_M_FILE": "/k", "RETENTION_DAYS": "30"} {
 		m[k] = v
 	}
 	c, err := load(envOf(m))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DB.Host != "db" || c.DB.Name != "x" || c.KMFile != "/k" || c.RetentionDays != 30 || c.Threshold != 5 {
+	if c.DB.Host != "db" || c.DB.Name != "x" || c.KMFile != "/k" || c.RetentionDays != 30 {
 		t.Fatalf("config = %+v", c)
 	}
 }
@@ -49,33 +48,15 @@ func TestLoadRequires(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsBadNumbers(t *testing.T) {
-	for _, tc := range []struct{ key, value string }{
-		{"RETENTION_DAYS", "0"}, {"RETENTION_DAYS", "-1"}, {"RETENTION_DAYS", "90d"},
-		{"T", "0"}, {"T", "three"}, {"T", "2.5"},
+// TestLoadChecksRetention checks that RETENTION_DAYS is from 1 to 90.
+func TestLoadChecksRetention(t *testing.T) {
+	for value, ok := range map[string]bool{
+		"1": true, "90": true, "91": false, "0": false, "-1": false, "90d": false, "2.5": false,
 	} {
 		m := required()
-		m[tc.key] = tc.value
-		if _, err := load(envOf(m)); err == nil {
-			t.Errorf("%s=%q accepted", tc.key, tc.value)
-		}
-	}
-}
-
-// TestLoadBounds checks the floor of T and the ceiling of RETENTION_DAYS,
-// and that the edges themselves are allowed.
-func TestLoadBounds(t *testing.T) {
-	for _, tc := range []struct {
-		key, value string
-		ok         bool
-	}{
-		{"T", "2", false}, {"T", "3", true}, {"T", "50", true},
-		{"RETENTION_DAYS", "91", false}, {"RETENTION_DAYS", "90", true}, {"RETENTION_DAYS", "1", true},
-	} {
-		m := required()
-		m[tc.key] = tc.value
-		if _, err := load(envOf(m)); (err == nil) != tc.ok {
-			t.Errorf("%s=%s: err = %v, want ok %v", tc.key, tc.value, err, tc.ok)
+		m["RETENTION_DAYS"] = value
+		if _, err := load(envOf(m)); (err == nil) != ok {
+			t.Errorf("RETENTION_DAYS=%s: err = %v, want ok %v", value, err, ok)
 		}
 	}
 }

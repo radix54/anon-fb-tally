@@ -4,7 +4,7 @@
 -- is not stored (SR9).
 
 -- tally-worker inserts the wrapped k_eph when it opens a round and deletes it
--- at close (D11). submission-service only reads it.
+-- at close. submission-service only reads it.
 CREATE TABLE submissions.round_keys (
     rid            uuid  PRIMARY KEY,
     nonce          bytea NOT NULL,
@@ -35,5 +35,5 @@ CREATE TABLE submissions.published_feedback (
 
 GRANT SELECT ON submissions.round_keys TO submit_svc;
 GRANT INSERT ON submissions.staging TO submit_svc;
-GRANT SELECT ON submissions.staging, submissions.published_feedback TO viewer; -- anyone may read them (FR7, D14)
+GRANT SELECT ON submissions.staging, submissions.published_feedback TO viewer; -- anyone may read them (FR7)
 GRANT SELECT ON submissions.published_feedback TO round_svc;

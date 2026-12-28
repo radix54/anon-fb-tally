@@ -36,7 +36,7 @@ func TestShuffleIsAPermutation(t *testing.T) {
 }
 
 // TestShuffleIsUniform checks that the published order is independent of the
-// arrival order (PLAN 24, SR9): every item lands in every position equally
+// arrival order (SR9): every item lands in every position equally
 // often, and every one of the 120 orders comes out equally often.
 func TestShuffleIsUniform(t *testing.T) {
 	pos, ord := chiSquares(t, shuffle[int])

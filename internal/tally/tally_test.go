@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"testing"
-	"time"
 	"uuid"
 
 	protocol "github.com/radix54/anon-fb-protocol"
@@ -20,7 +19,8 @@ import (
 type fakeRound struct {
 	id        uuid.UUID
 	state     string
-	ring      []byte
+	threshold int
+	ring      []byte // empty before the round opens
 	pkEHash   []byte
 	key       *RoundKey // nil before the round opens and after it closes
 	staged    []Record
@@ -41,50 +41,58 @@ func (r *fakeRound) records(yield func(Record, error) bool) {
 }
 
 // fakeStore treats every round as due. Like the real store, it opens a round
-// together with its key, and applies a close only if decide succeeds.
+// together with its key, and applies a close only if decide succeeds. Every
+// round may have a ring of 3 to 5 members.
 type fakeStore struct {
-	rounds  []*fakeRound
-	err     error
-	vacuums int
+	enrolled [][]byte // every enrolled public key
+	rounds   []*fakeRound
+	err      error
+	vacuums  int
 }
 
-func (s *fakeStore) OpenNext(_ context.Context, wrapKey func(uuid.UUID) (RoundKey, error)) (uuid.UUID, bool, error) {
+func (s *fakeStore) OpenNext(_ context.Context, start func(Opening) (Start, error)) (Moved, bool, error) {
 	if s.err != nil {
-		return uuid.UUID{}, false, s.err
+		return Moved{}, false, s.err
 	}
 	for _, r := range s.rounds {
-		if r.state == "scheduled" {
-			key, err := wrapKey(r.id)
-			if err != nil {
-				return uuid.UUID{}, false, err
-			}
-			r.key, r.state = &key, "open"
-			return r.id, true, nil
+		if r.state != "scheduled" {
+			continue
 		}
+		st, err := start(Opening{ID: r.id, RMin: 3, RMax: 5, Keys: s.enrolled})
+		if err != nil {
+			return Moved{}, false, err
+		}
+		r.state = StateDiscarded
+		if len(st.Ring) > 0 {
+			r.state, r.ring, r.key = StateOpen, st.Ring, &st.Key
+		}
+		return Moved{ID: r.id, State: r.state}, true, nil
 	}
-	return uuid.UUID{}, false, nil
+	return Moved{}, false, nil
 }
 
-func (s *fakeStore) CloseNext(_ context.Context, decide func(Closing) (Outcome, error)) (Closed, bool, error) {
+func (s *fakeStore) CloseNext(_ context.Context, decide func(Closing) (Outcome, error)) (Moved, bool, error) {
 	if s.err != nil {
-		return Closed{}, false, s.err
+		return Moved{}, false, s.err
 	}
 	for _, r := range s.rounds {
 		if r.state != "open" {
 			continue
 		}
-		out, err := decide(Closing{ID: r.id, Ring: r.ring, EvaluatorKeyHash: r.pkEHash, Key: *r.key, Records: r.records})
+		out, err := decide(Closing{
+			ID: r.id, Ring: r.ring, Threshold: r.threshold, EvaluatorKeyHash: r.pkEHash, Key: *r.key, Records: r.records,
+		})
 		if err != nil {
-			return Closed{}, false, err
+			return Moved{}, false, err
 		}
-		r.state, r.published = "discarded", nil
+		r.state, r.published = StateDiscarded, nil
 		if out.Publish {
-			r.state, r.published = "published", out.Items
+			r.state, r.published = StatePublished, out.Items
 		}
 		r.staged, r.key = nil, nil
-		return Closed{ID: r.id, Published: out.Publish}, true, nil
+		return Moved{ID: r.id, State: r.state}, true, nil
 	}
-	return Closed{}, false, nil
+	return Moved{}, false, nil
 }
 
 func (s *fakeStore) Vacuum(context.Context) error {
@@ -100,7 +108,8 @@ type testRound struct {
 	pkE   []byte
 }
 
-// newRound adds a scheduled round of n members to s.
+// newRound adds a scheduled round with t = 3 to s, and enrolls n Participants
+// for it in place of those before.
 func (s *fakeStore) newRound(t testing.TB, n int) *testRound {
 	t.Helper()
 	bySK := map[string][]byte{}
@@ -123,14 +132,14 @@ func (s *fakeStore) newRound(t testing.TB, n int) *testRound {
 	pkE := dk.EncapsulationKey().Bytes()
 	hash := protocol.PKEHash(pkE)
 	rd := &testRound{
-		fakeRound: &fakeRound{id: uuid.NewV4(), state: "scheduled", ring: ring.Encode(), pkEHash: hash[:]},
+		fakeRound: &fakeRound{id: uuid.NewV4(), state: "scheduled", threshold: 3, pkEHash: hash[:]},
 		ringR:     ring,
 		pkE:       pkE,
 	}
 	for i := range ring.Len() {
 		rd.sks = append(rd.sks, bySK[string(ring.Key(i))])
 	}
-	s.rounds = append(s.rounds, rd.fakeRound)
+	s.rounds, s.enrolled = append(s.rounds, rd.fakeRound), keys
 	return rd
 }
 
@@ -198,23 +207,21 @@ func (rd *testRound) submit(t *testing.T, kEph []byte, i int) []byte {
 	return d[:]
 }
 
-// newWorker returns a worker with a fresh k_M and t = 3.
+// newWorker returns a worker with a fresh k_M.
 func newWorker(t *testing.T) (*Worker, *fakeStore, []byte) {
 	t.Helper()
 	s := &fakeStore{}
 	kM := randomBytes(t, wrap.KeySize)
-	return NewWorker(s, kM, 3), s, kM
+	return NewWorker(s, kM), s, kM
 }
 
 // openRound adds a round of n members and opens it, keeping it open.
 func openRound(t *testing.T, w *Worker, s *fakeStore, kM []byte, n int) (*testRound, []byte) {
 	t.Helper()
 	rd := s.newRound(t, n)
-	key, err := w.wrapRoundKey(rd.id)
-	if err != nil {
-		t.Fatal(err)
+	if m, ok, err := s.OpenNext(context.Background(), w.start); !ok || err != nil || m.State != StateOpen {
+		t.Fatalf("open: %+v, %v, %v", m, ok, err)
 	}
-	rd.key, rd.state = &key, "open"
 	return rd, rd.kEph(t, kM)
 }
 
@@ -251,12 +258,12 @@ func TestOpenDrawsAWrappedRoundKey(t *testing.T) {
 	w, s, kM := newWorker(t)
 	a, b := s.newRound(t, 3), s.newRound(t, 3)
 	for range 2 {
-		if _, ok, err := s.OpenNext(context.Background(), w.wrapRoundKey); !ok || err != nil {
+		if _, ok, err := s.OpenNext(context.Background(), w.start); !ok || err != nil {
 			t.Fatalf("open: %v, %v", ok, err)
 		}
 	}
 	if a.state != "open" || b.state != "open" || a.key == nil || b.key == nil {
-		t.Fatalf("states %q, %q: every due round opens with a key (D11)", a.state, b.state)
+		t.Fatalf("states %q, %q: every due round opens with a key", a.state, b.state)
 	}
 	ka, kb := a.kEph(t, kM), b.kEph(t, kM)
 	if len(ka) != protocol.RoundKeySize || bytes.Equal(ka, kb) {
@@ -268,6 +275,45 @@ func TestOpenDrawsAWrappedRoundKey(t *testing.T) {
 	// The AAD binds the key to its round: b's key does not open as a's.
 	if _, err := wrap.Open(kM, bytes.Join([][]byte{b.key.Nonce, b.key.Wrapped}, nil), protocol.RoundKeyAAD(a.id)); err == nil {
 		t.Fatal("a round key opens under another round's AAD")
+	}
+}
+
+// TestOpenFixesTheRing checks that the ring holds whoever is enrolled when the
+// round opens, sorted and without duplicates.
+func TestOpenFixesTheRing(t *testing.T) {
+	w, s, _ := newWorker(t)
+	rd := s.newRound(t, 4)
+	s.enrolled = append(s.enrolled, s.enrolled[0])
+	if _, _, err := s.OpenNext(context.Background(), w.start); err != nil {
+		t.Fatal(err)
+	}
+	if rd.state != StateOpen || !bytes.Equal(rd.ring, rd.ringR.Encode()) {
+		t.Fatalf("state %q, ring %x", rd.state, rd.ring)
+	}
+}
+
+// TestOpenDiscardsOutsideTheBounds checks that a round whose Participants left,
+// or became too many, since its creation does not open.
+func TestOpenDiscardsOutsideTheBounds(t *testing.T) {
+	for enrolled, want := range map[int]string{
+		0: StateDiscarded, 2: StateDiscarded, 3: StateOpen, 5: StateOpen, 6: StateDiscarded,
+	} {
+		w, s, _ := newWorker(t)
+		rd := s.newRound(t, 6)
+		s.enrolled = s.enrolled[:enrolled]
+		m, ok, err := s.OpenNext(context.Background(), w.start)
+		if !ok || err != nil || m.State != want || rd.state != want {
+			t.Errorf("%d enrolled: %+v, %v, %v; want %s", enrolled, m, ok, err, want)
+		}
+	}
+}
+
+func TestOpenRefusesABadKey(t *testing.T) {
+	w, s, _ := newWorker(t)
+	rd := s.newRound(t, 4)
+	s.enrolled[0] = []byte("not a public key")
+	if err := w.RunOnce(context.Background()); err == nil || rd.state != "scheduled" {
+		t.Fatalf("err %v, state %q: a damaged key is a fault to look into", err, rd.state)
 	}
 }
 
@@ -324,6 +370,22 @@ func TestCloseDiscardsBelowTheThreshold(t *testing.T) {
 	}
 	if rd.state != "discarded" || rd.published != nil || rd.key != nil || rd.staged != nil {
 		t.Fatalf("state %q: want discarded, nothing published, k_eph gone (FR5)", rd.state)
+	}
+}
+
+// TestCloseUsesTheRoundsOwnThreshold checks that the t stored with the round
+// decides, so that no later change of the setting can lower it.
+func TestCloseUsesTheRoundsOwnThreshold(t *testing.T) {
+	for threshold, want := range map[int]string{4: StatePublished, 5: StateDiscarded} {
+		w, s, kM := newWorker(t)
+		rd, kEph := openRound(t, w, s, kM, 5)
+		rd.threshold = threshold
+		for i := range 4 {
+			rd.submit(t, kEph, i)
+		}
+		if err := w.RunOnce(context.Background()); err != nil || rd.state != want {
+			t.Errorf("t = %d with 4 signers: state %q, %v; want %s", threshold, rd.state, err, want)
+		}
 	}
 }
 
@@ -464,7 +526,7 @@ func TestCloseWithTheWrongKMKeepsTheRound(t *testing.T) {
 	for i := range 3 {
 		rd.submit(t, kEph, i)
 	}
-	wrong := NewWorker(s, randomBytes(t, wrap.KeySize), 3)
+	wrong := NewWorker(s, randomBytes(t, wrap.KeySize))
 	if err := wrong.RunOnce(context.Background()); err == nil {
 		t.Fatal("a k_eph that does not unwrap was not an error")
 	}
@@ -500,104 +562,6 @@ func TestRunOnceWithNothingDue(t *testing.T) {
 	}
 }
 
-// notify records a call on ch without ever blocking the loop under test.
-func notify(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
-func TestLoopRunsAtStartAndOnEveryTick(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	calls := make(chan struct{}, 10)
-	done := make(chan struct{})
-	go func() {
-		Loop(ctx, time.Millisecond, "test", func(context.Context) error {
-			notify(calls)
-			return errors.New("fails, and the loop goes on")
-		})
-		close(done)
-	}()
-	for range 3 {
-		select {
-		case <-calls:
-		case <-time.After(5 * time.Second):
-			t.Fatal("step was not called")
-		}
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Loop did not return after cancel")
-	}
-}
-
-func TestLoopStartsWithAStep(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	called := make(chan struct{}, 1)
-	go Loop(ctx, time.Hour, "test", func(context.Context) error {
-		notify(called)
-		return nil
-	})
-	select {
-	case <-called:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no step at start: the first one waited for a tick")
-	}
-}
-
-func TestWaitForReturnsOnceReady(t *testing.T) {
-	calls := 0
-	err := WaitFor(context.Background(), time.Millisecond, func(context.Context) (bool, error) {
-		calls++
-		return calls == 3, nil
-	})
-	if err != nil || calls != 3 {
-		t.Fatalf("WaitFor: %v after %d calls, want nil after 3", err, calls)
-	}
-}
-
-func TestWaitForChecksAtStart(t *testing.T) {
-	calls := 0
-	err := WaitFor(context.Background(), time.Hour, func(context.Context) (bool, error) {
-		calls++
-		return true, nil
-	})
-	if err != nil || calls != 1 {
-		t.Fatalf("WaitFor: %v after %d calls; the first check waited for a tick", err, calls)
-	}
-}
-
-func TestWaitForStopsAtAnError(t *testing.T) {
-	failure := errors.New("the database refused")
-	calls := 0
-	err := WaitFor(context.Background(), time.Millisecond, func(context.Context) (bool, error) {
-		calls++
-		return false, failure
-	})
-	if !errors.Is(err, failure) || calls != 1 {
-		t.Fatalf("WaitFor: %v after %d calls, want the check's error after 1", err, calls)
-	}
-}
-
-func TestWaitForStopsWhenCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	calls := 0
-	err := WaitFor(ctx, time.Millisecond, func(context.Context) (bool, error) {
-		calls++
-		if calls == 2 {
-			cancel()
-		}
-		return false, nil
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("WaitFor: %v, want context.Canceled", err)
-	}
-}
-
 // FuzzOpenRecord seals arbitrary plaintext as a staged record, as a tampered
 // database could hold it. openRecord must never panic, and must accept only
 // a c || sigma that verifies for the round.
@@ -609,7 +573,7 @@ func FuzzOpenRecord(f *testing.F) {
 	f.Add(bytes.Join([][]byte{c, sigma}, nil))
 	f.Add(c)
 	f.Add([]byte{})
-	closing := Closing{ID: rd.id, Ring: rd.ring, EvaluatorKeyHash: rd.pkEHash}
+	closing := Closing{ID: rd.id, EvaluatorKeyHash: rd.pkEHash}
 	scope := lrs.Scope(protocol.TagLink, rd.id[:])
 	f.Fuzz(func(t *testing.T, pt []byte) {
 		item, tag, err := openRecord(kEph, closing, rd.ringR, sealRecord(t, kEph, rd.id, pt))

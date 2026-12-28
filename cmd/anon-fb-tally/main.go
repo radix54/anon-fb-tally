@@ -1,7 +1,7 @@
-// Command anon-fb-tally opens rounds, creating their k_eph (D11), and closes
-// them: it counts distinct signers, then publishes a crypto/rand shuffle or
-// shreds the round (FR5, SR9). Once a day it purges published items past
-// retention (NFR2). It migrates the submissions schema and serves no HTTP.
+// Command anon-fb-tally opens rounds, fixing their ring and drawing their k_eph,
+// and closes them: it counts distinct signers, then publishes a crypto/rand
+// shuffle or shreds the round (FR5, SR9). Once an hour it purges published
+// items past retention (NFR2). It migrates the submissions schema and serves no HTTP.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"github.com/radix54/anon-fb-service/db"
 	"github.com/radix54/anon-fb-service/logx"
 	"github.com/radix54/anon-fb-service/migrate"
+	"github.com/radix54/anon-fb-service/poll"
 	"github.com/radix54/anon-fb-service/secret"
 	"github.com/radix54/anon-fb-tally/internal/config"
 	"github.com/radix54/anon-fb-tally/internal/store"
@@ -58,22 +59,16 @@ func run() error {
 	slog.Info("schema migrated", "migrations", n)
 
 	st := store.New(pool, cfg.RetentionDays)
-	// round-service creates rounds.rounds; wait for it rather than fail
-	// every step until it does.
-	if err := tally.WaitFor(ctx, time.Second, st.RoundsReady); err != nil {
+	// Wait for the tables of the other services rather than fail every step
+	// until they are there.
+	if err := poll.WaitFor(ctx, time.Second, st.Ready); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil // stopped while waiting
 		}
 		return err
 	}
-	slog.Info("rounds schema ready")
-	go tally.Loop(ctx, tally.PurgeEvery, "purge", func(ctx context.Context) error {
-		items, err := st.Purge(ctx)
-		if err == nil {
-			slog.Info("retention purge done", "items", items)
-		}
-		return err
-	})
-	tally.Loop(ctx, tally.TickEvery, "tick", tally.NewWorker(st, kM, cfg.Threshold).RunOnce)
+	slog.Info("other schemas ready")
+	go poll.Loop(ctx, tally.PurgeEvery, "retention purge", st.Purge)
+	poll.Loop(ctx, tally.TickEvery, "tick", tally.NewWorker(st, kM).RunOnce)
 	return nil
 }

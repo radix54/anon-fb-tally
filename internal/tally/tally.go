@@ -1,5 +1,5 @@
-// Package tally opens and closes rounds (D11, D15). It draws each round's
-// k_eph when the round opens. At closes_at it verifies every staged record,
+// Package tally opens and closes rounds. When a round opens, it fixes the
+// round's ring and draws its k_eph. At closes_at it verifies every staged record,
 // drops the invalid ones, counts distinct signers, and either publishes the
 // valid records in a random order or shreds the round (FR5, SR9). No service
 // checks a signature before that (NFR4), so this package alone keeps forged
@@ -23,10 +23,17 @@ import (
 )
 
 // How often the worker runs: rounds are opened and closed once a minute, and
-// published items past retention are purged once a day.
+// published items past retention are purged once an hour.
 const (
 	TickEvery  = time.Minute
-	PurgeEvery = 24 * time.Hour
+	PurgeEvery = time.Hour
+)
+
+// The states a round moves to.
+const (
+	StateOpen      = "open"
+	StatePublished = "published"
+	StateDiscarded = "discarded"
 )
 
 // errBadRecord means a staged record has the wrong size or header.
@@ -47,12 +54,27 @@ type Record struct {
 	Blob  []byte
 }
 
+// Opening is a round being opened, with everything start reads.
+type Opening struct {
+	ID         uuid.UUID
+	RMin, RMax int      // the bounds of its ring
+	Keys       [][]byte // every enrolled public key
+}
+
+// Start is what an opened round starts with. A Start without a ring means that
+// the round cannot take place and is discarded.
+type Start struct {
+	Ring []byte // R in its lrs encoding
+	Key  RoundKey
+}
+
 // Closing is a round being closed, with everything decide reads. Records yields
 // the staged records one at a time: anyone can stage junk, so they are never
 // all held in memory. It ends after the first error.
 type Closing struct {
 	ID               uuid.UUID
 	Ring             []byte // R in its lrs encoding
+	Threshold        int    // the round's t
 	EvaluatorKeyHash []byte // H(pk_E)
 	Key              RoundKey
 	Records          iter.Seq2[Record, error]
@@ -65,26 +87,27 @@ type Outcome struct {
 	Items   []protocol.Item
 }
 
-// Closed reports a round that CloseNext closed.
-type Closed struct {
-	ID        uuid.UUID
-	Published bool
+// Moved reports a round that changed state.
+type Moved struct {
+	ID    uuid.UUID
+	State string
 }
 
 // Store is the database side of the worker.
 type Store interface {
 	// OpenNext opens one round that is due, if any. In one transaction it
-	// takes a scheduled round with opens_at <= now, stores the key that
-	// wrapKey returns for it and sets state = open (D11). ok is false when no
-	// round is due.
-	OpenNext(ctx context.Context, wrapKey func(rid uuid.UUID) (RoundKey, error)) (rid uuid.UUID, ok bool, err error)
+	// takes a scheduled round with opens_at <= now, reads the enrolled public
+	// keys and applies the Start that start returns: it stores the ring and the
+	// round key and sets the state. Nobody can enroll or leave in between. ok
+	// is false when no round is due.
+	OpenNext(ctx context.Context, start func(Opening) (Start, error)) (moved Moved, ok bool, err error)
 	// CloseNext closes one round that is due, if any. In one transaction it
 	// takes an open round with closes_at <= now, reads its round key and
 	// staged records, and applies the Outcome that decide returns: it writes
 	// the items in their order, deletes the staged rows and the round key, and
 	// sets the state and retention_until. An error from decide leaves the
 	// round open, to be tried again. ok is false when no round is due.
-	CloseNext(ctx context.Context, decide func(Closing) (Outcome, error)) (closed Closed, ok bool, err error)
+	CloseNext(ctx context.Context, decide func(Closing) (Outcome, error)) (moved Moved, ok bool, err error)
 	// Vacuum runs VACUUM on the staging and round key tables, so the rows a
 	// close deleted leave the table files.
 	Vacuum(ctx context.Context) error
@@ -92,15 +115,13 @@ type Store interface {
 
 // Worker opens and closes rounds.
 type Worker struct {
-	store     Store
-	kM        []byte
-	threshold int
+	store Store
+	kM    []byte
 }
 
-// NewWorker returns a Worker. kM is k_M, wrap.KeySize bytes, and threshold is
-// t, the same for every round (D23).
-func NewWorker(store Store, kM []byte, threshold int) *Worker {
-	return &Worker{store: store, kM: kM, threshold: threshold}
+// NewWorker returns a Worker. kM is k_M, wrap.KeySize bytes.
+func NewWorker(store Store, kM []byte) *Worker {
+	return &Worker{store: store, kM: kM}
 }
 
 // RunOnce opens every round that is due, then closes every round that is
@@ -108,18 +129,18 @@ func NewWorker(store Store, kM []byte, threshold int) *Worker {
 // run tries again.
 func (w *Worker) RunOnce(ctx context.Context) error {
 	for {
-		rid, ok, err := w.store.OpenNext(ctx, w.wrapRoundKey)
+		r, ok, err := w.store.OpenNext(ctx, w.start)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			break
 		}
-		slog.Info("round opened", "rid", rid.String())
+		slog.Info("round due to open", "rid", r.ID.String(), "state", r.State)
 	}
 	closed := false
 	for {
-		c, ok, err := w.store.CloseNext(ctx, w.decide)
+		r, ok, err := w.store.CloseNext(ctx, w.decide)
 		if err != nil {
 			return err
 		}
@@ -127,11 +148,7 @@ func (w *Worker) RunOnce(ctx context.Context) error {
 			break
 		}
 		closed = true
-		state := "discarded"
-		if c.Published {
-			state = "published"
-		}
-		slog.Info("round closed", "rid", c.ID.String(), "state", state)
+		slog.Info("round closed", "rid", r.ID.String(), "state", r.State)
 	}
 	if closed {
 		return w.store.Vacuum(ctx)
@@ -139,8 +156,27 @@ func (w *Worker) RunOnce(ctx context.Context) error {
 	return nil
 }
 
+// start builds the ring of an opening round from every enrolled key, sorted and
+// without duplicates, and draws its k_eph. The number enrolled may have changed
+// since the round was created. If it is outside the round's bounds, the round
+// is discarded.
+func (w *Worker) start(o Opening) (Start, error) {
+	ring, err := lrs.NewRing(o.Keys, lsag.PublicKeySize)
+	if err != nil && !errors.Is(err, lrs.ErrEmptyRing) {
+		return Start{}, err
+	}
+	if n := ring.Len(); n < o.RMin || n > o.RMax {
+		return Start{}, nil
+	}
+	key, err := w.wrapRoundKey(o.ID)
+	if err != nil {
+		return Start{}, err
+	}
+	return Start{Ring: ring.Encode(), Key: key}, nil
+}
+
 // wrapRoundKey draws a fresh k_eph for round rid and seals it under k_M with
-// the AAD protocol.RoundKeyAAD(rid) (open step 1).
+// the AAD protocol.RoundKeyAAD(rid).
 func (w *Worker) wrapRoundKey(rid uuid.UUID) (RoundKey, error) {
 	kEph := make([]byte, protocol.RoundKeySize)
 	defer clear(kEph)
@@ -154,8 +190,7 @@ func (w *Worker) wrapRoundKey(rid uuid.UUID) (RoundKey, error) {
 	return RoundKey{Nonce: sealed[:wrap.NonceSize], Wrapped: sealed[wrap.NonceSize:]}, nil
 }
 
-// decide verifies a closing round's records and chooses its outcome (close
-// steps 3 to 6). A record that does not open, parse or verify is dropped and
+// decide verifies a closing round's records and chooses its outcome. A record that does not open, parse or verify is dropped and
 // counts for nothing: submission-service stores every well-formed item. With
 // fewer than t distinct signers the round is discarded, and neither their
 // number nor the number of records is kept. Otherwise every valid record is
@@ -189,7 +224,7 @@ func (w *Worker) decide(c Closing) (Outcome, error) {
 	if dropped > 0 {
 		slog.Info("invalid records dropped", "rid", c.ID.String(), "dropped", dropped)
 	}
-	if len(signers) < w.threshold {
+	if len(signers) < c.Threshold {
 		return Outcome{}, nil
 	}
 	if err := shuffle(items); err != nil {
@@ -220,45 +255,4 @@ func openRecord(kEph []byte, c Closing, ring lrs.Ring, rec Record) (protocol.Ite
 	}
 	d := protocol.Receipt(env, sigma)
 	return protocol.Item{Envelope: env, Signature: sigma, Receipt: d[:]}, tag, nil
-}
-
-// WaitFor calls ready at once and then every interval until it reports true,
-// and returns nil. It returns ready's error, or ctx's error if ctx ends
-// first. The worker uses it at start: round-service creates rounds.rounds,
-// and the two services start in no fixed order.
-func WaitFor(ctx context.Context, every time.Duration, ready func(context.Context) (bool, error)) error {
-	tick := time.NewTicker(every)
-	defer tick.Stop()
-	for {
-		ok, err := ready(ctx)
-		if err != nil {
-			return err
-		}
-		if ok {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
-}
-
-// Loop calls step at once and then every interval until ctx ends. A failed
-// step is logged under name and tried again at the next tick, so a database
-// outage delays the work but never stops the worker.
-func Loop(ctx context.Context, every time.Duration, name string, step func(context.Context) error) {
-	tick := time.NewTicker(every)
-	defer tick.Stop()
-	for {
-		if err := step(ctx); err != nil && ctx.Err() == nil {
-			slog.Error("run failed", "step", name, "err", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
 }
